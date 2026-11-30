@@ -1,4 +1,4 @@
-/* 页面由 ./config 数据地址 / site.json 驱动；线路状态由访客浏览器直接探测 */
+/* 页面由 ./config 数据地址驱动；线路状态由访客浏览器直接探测 */
 
 const state = {
   check: {},
@@ -18,7 +18,7 @@ async function boot() {
   const cfg = await loadConfig();
 
   if (!cfg) {
-    $('groups').innerHTML = '<p class="empty">配置加载失败，请检查 ./config 数据地址或 site.json 是否可用</p>';
+    $('groups').innerHTML = '<p class="empty">配置加载失败，请检查 ./config 数据地址是否可用</p>';
     return;
   }
 
@@ -91,7 +91,7 @@ function render(groups) {
   root.innerHTML = '';
 
   if (!groups.length) {
-    root.append(el('p', 'empty', '暂无线路，请在 config/site.json 中添加'));
+    root.append(el('p', 'empty', '暂无线路，请在后台配置中添加'));
     return;
   }
 
@@ -455,7 +455,7 @@ async function loadConfig() {
         return cfg;
       }
     } catch {
-      // 数据接口不可用时回退到内联配置/静态文件
+      // 数据接口不可用时回退到内联配置
     }
   }
 
@@ -465,17 +465,6 @@ async function loadConfig() {
     return embedded;
   }
 
-  for (const url of ['/api/site', './site.json', '/site.json']) {
-    try {
-      const cfg = await getJSON(url);
-      if (cfg && (cfg.groups || cfg.site)) {
-        if (cfg.site && cfg.site.key) state.siteKey = cfg.site.key;
-        return cfg;
-      }
-    } catch {
-      // 当前数据源不可用，继续尝试下一个
-    }
-  }
   return null;
 }
 
