@@ -494,6 +494,7 @@ body.checking .btn-check { color: var(--accent); border-color: var(--border-h); 
 }
 
 /* 检测后隐藏本机不可达的条目，以及整组都不可达的卡片 */
+.item.is-over-limit,
 .item.is-hidden,
 .card.is-hidden { display: none; }
 

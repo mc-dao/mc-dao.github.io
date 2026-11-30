@@ -1,10 +1,13 @@
-/* 页面完全由 site.json 驱动；线路状态由访客浏览器直接探测 */
+/* 页面由 ./config 数据地址驱动；线路状态由访客浏览器直接探测 */
 
 const state = {
   check: {},
   busy: false,
   timer: null,
   lastAt: 0,
+  siteKey: '',
+  dataUrl: '',
+  reportUrl: '',
 };
 
 const $ = (id) => document.getElementById(id);
@@ -12,19 +15,11 @@ const $ = (id) => document.getElementById(id);
 boot();
 
 async function boot() {
-  let cfg = readEmbeddedConfig();
+  const cfg = await loadConfig();
 
   if (!cfg) {
-    try {
-      cfg = await getJSON('/api/site');
-    } catch {
-      try {
-        cfg = await getJSON('/site.json');
-      } catch {
-        $('groups').innerHTML = '<p class="empty">配置加载失败，请检查 config/site.json 是否存在且为合法 JSON</p>';
-        return;
-      }
-    }
+    $('groups').innerHTML = '<p class="empty">配置加载失败，请检查 ./config 数据地址是否可用</p>';
+    return;
   }
 
   applySite(cfg.site || {});
@@ -56,15 +51,30 @@ function applySite(site) {
     document.title = site.title;
     const title = $('site-title');
     if (title) title.textContent = site.title;
+    setMeta('property', 'og:title', site.title);
   }
-  if (site.name) $('site-name').textContent = site.name;
+  if (site.name) {
+    $('site-name').textContent = site.name;
+    setMeta('property', 'og:site_name', site.name);
+  }
   if (site.subtitle) $('site-subtitle').textContent = site.subtitle;
   if (site.description) {
-    const tag = document.querySelector('meta[name="description"]');
-    if (tag) tag.setAttribute('content', site.description);
+    setMeta('name', 'description', site.description);
+    setMeta('property', 'og:description', site.description);
   }
+  if (site.keywords) setMeta('name', 'keywords', site.keywords);
   if (site.domain) $('site-domain').textContent = site.domain;
   $('site-footer').textContent = site.footer || '';
+}
+
+function setMeta(attr, key, value) {
+  let tag = document.head.querySelector(`meta[${attr}="${key}"]`);
+  if (!tag) {
+    tag = document.createElement('meta');
+    tag.setAttribute(attr, key);
+    document.head.append(tag);
+  }
+  tag.setAttribute('content', value);
 }
 
 /* ---------------- 渲染 ---------------- */
@@ -81,34 +91,42 @@ function render(groups) {
   root.innerHTML = '';
 
   if (!groups.length) {
-    root.append(el('p', 'empty', '暂无线路，请在 config/site.json 中添加'));
+    root.append(el('p', 'empty', '暂无线路，请在后台配置中添加'));
     return;
   }
 
   for (const group of groups) {
     const card = el('section', 'card');
     const items = group.items || [];
+    const limit = groupDisplayLimit(group);
+    const shown = Math.min(items.length, limit);
 
     const head = el('div', 'card-head');
     const headMain = el('div', 'card-main');
     headMain.append(el('h2', 'section-title', group.title || ''));
     if (group.description) headMain.append(el('p', 'card-desc', group.description));
-    head.append(headMain, el('span', 'card-count', String(items.length).padStart(2, '0') + ' 条'));
+
+    const count = el('span', 'card-count', String(shown).padStart(2, '0') + ' 条');
+    if (shown < items.length) {
+      count.title = `共 ${items.length} 条，展示前 ${shown} 条，全部参与测速`;
+    }
+    head.append(headMain, count);
     card.append(head);
 
     const list = el('div', 'list');
-    for (const item of items) list.append(renderItem(item));
+    items.forEach((item, index) => list.append(renderItem(item, group, index >= limit)));
     card.append(list);
 
     root.append(card);
   }
 }
 
-function renderItem(item) {
+function renderItem(item, group, overLimit) {
   const link = el('a', 'item');
   link.href = item.url;
   link.rel = 'noopener noreferrer';
   if (/^https?:/i.test(item.url || '')) link.target = '_blank';
+  if (overLimit) link.classList.add('is-over-limit');
 
   const badges = Array.isArray(item.badges) ? item.badges : [];
   if (badges.some((badge) => badge.tone === 'gold')) link.classList.add('featured');
@@ -117,10 +135,14 @@ function renderItem(item) {
   top.append(el('span', 'name', item.name || item.url || ''));
 
   const status = el('div', 'status');
-  const probeable = item.check !== false && /^https?:\/\//i.test(item.url || '');
+  const targetUrl = httpsUrl(item.url);
+  const forceProbe = groupKind(group) === 'publish';
+  const probeable = (forceProbe || item.check !== false) && !!targetUrl;
 
   if (probeable) {
-    status.dataset.url = item.url;
+    status.dataset.url = targetUrl;
+    status.dataset.domain = itemDomain(item);
+    status.dataset.kind = groupKind(group);
     const pill = el('span', 'pill unknown');
     pill.append(el('i', 'dot'), el('span', 'label', '未检测'));
     status.append(pill, el('span', 'ms', ''));
@@ -148,14 +170,53 @@ function renderItem(item) {
   return link;
 }
 
-/* ---------------- 客户端探测 ---------------- */
+function groupDisplayLimit(group) {
+  const key = group.key || '';
+  if (key === 'channel' || group.title === '发布渠道') return 2;
+  if (key === 'line' || group.title === '可用网址') return 4;
+  return Infinity;
+}
+
+function groupKind(group) {
+  const key = group.key || '';
+  if (key === 'channel' || group.title === '发布渠道') return 'publish';
+  if (key === 'line' || group.title === '可用网址') return 'business';
+  return key || 'other';
+}
+
+function itemDomain(item) {
+  try {
+    return new URL(item.url).hostname;
+  } catch {
+    return String(item.name || '').trim();
+  }
+}
+
+function httpsUrl(value) {
+  let raw = String(value || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('//')) raw = 'https:' + raw;
+  else if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = 'https://' + raw;
+
+  try {
+    const url = new URL(raw, location.href);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    url.protocol = 'https:';
+    if (url.port === '80') url.port = '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+/* ---------------- 线路探速 ---------------- */
 
 async function poll(force) {
   if (state.busy) return;
   state.busy = true;
   document.body.classList.add('checking');
   $('refresh').disabled = true;
-  $('check-info').textContent = '正在通过本机网络检测…';
+  $('check-info').textContent = '正在通过本机网络进行 HTTPS 测速…';
 
   const cells = Array.from(document.querySelectorAll('.status[data-url]'));
   if (force) {
@@ -169,11 +230,20 @@ async function poll(force) {
   const method = String(state.check.method || 'HEAD').toUpperCase() === 'GET' ? 'GET' : 'HEAD';
   const limit = Math.max(1, Math.min(Number(state.check.concurrency) || 4, cells.length || 1));
   let cursor = 0;
+  const results = [];
 
   const worker = async () => {
     while (cursor < cells.length) {
       const cell = cells[cursor++];
-      paint(cell, await probe(cell.dataset.url, method, timeout));
+      const result = await probe(cell.dataset.url, method, timeout);
+      paint(cell, result);
+      results.push({
+        domain: cell.dataset.domain || '',
+        kind: cell.dataset.kind || '',
+        status: result.status,
+        response_ms: result.ms,
+        error: result.error || '',
+      });
     }
   };
 
@@ -182,7 +252,10 @@ async function poll(force) {
     applyVisibility(cells);
     state.lastAt = Date.now();
     $('check-info').textContent =
-      '本机检测完成 · ' + new Date(state.lastAt).toLocaleTimeString('zh-CN', { hour12: false });
+      '本机 HTTPS 测速完成 · ' + new Date(state.lastAt).toLocaleTimeString('zh-CN', { hour12: false });
+
+    // 上报发布域名和业务域名的全部测速结果，失败不影响页面
+    reportProbeResults(results);
   } finally {
     state.busy = false;
     document.body.classList.remove('checking');
@@ -194,14 +267,19 @@ async function poll(force) {
 function applyVisibility(cells) {
   for (const cell of cells) {
     const item = cell.closest('.item');
-    if (!item) continue;
+    if (!item || item.classList.contains('is-over-limit')) continue;
+    // 发布页域名始终展示，不可达时只显示红色状态
+    if (cell.dataset.kind === 'publish') {
+      item.classList.remove('is-hidden');
+      continue;
+    }
     if (cell.dataset.status === 'down') item.classList.add('is-hidden');
     else if (cell.dataset.status === 'up') item.classList.remove('is-hidden');
   }
 
   const cards = Array.from(document.querySelectorAll('#groups .card'));
   for (const card of cards) {
-    const items = Array.from(card.querySelectorAll('.item'));
+    const items = Array.from(card.querySelectorAll('.item:not(.is-over-limit)'));
     const visible = items.filter((item) => !item.classList.contains('is-hidden')).length;
     card.classList.toggle('is-hidden', items.length > 0 && visible === 0);
 
@@ -214,9 +292,9 @@ function applyVisibility(cells) {
 }
 
 async function probe(url, method, timeout) {
-  // HTTPS 页面里的 HTTP 请求会被浏览器直接拦截，提前说明原因
-  if (location.protocol === 'https:' && /^http:/i.test(url)) {
-    return { status: 'down', ms: null, error: 'HTTPS 页面无法探测 HTTP 线路' };
+  const target = httpsUrl(url);
+  if (!target) {
+    return { status: 'down', ms: null, error: '无效的 HTTPS 地址' };
   }
 
   const controller = new AbortController();
@@ -224,8 +302,8 @@ async function probe(url, method, timeout) {
   const started = performance.now();
 
   try {
-    // no-cors：不要求目标站配置 CORS，但响应为 opaque，读不到状态码
-    await fetch(url, {
+    // 统一使用 HTTPS；no-cors 不要求目标站配置 CORS，但响应为 opaque
+    await fetch(target, {
       method,
       mode: 'no-cors',
       cache: 'no-store',
@@ -263,12 +341,12 @@ function paint(cell, result) {
   if (ms) ms.textContent = result && result.ms != null ? result.ms + 'ms' : '';
 
   if (status === 'checking') {
-    pill.title = '正在从当前设备发起探测';
+    pill.title = '正在从当前设备发起 HTTPS 探测';
     return;
   }
 
   const detail = result
-    ? [result.ms != null ? result.ms + ' ms' : null, result.error || '本机网络可达，仅代表连接通畅']
+    ? [result.ms != null ? result.ms + ' ms' : null, result.error || '本机 HTTPS 可达，仅代表连接通畅']
         .filter(Boolean)
         .join(' · ')
     : '';
@@ -283,10 +361,196 @@ function schedule() {
   }, interval);
 }
 
+async function reportProbeResults(results) {
+  if (!state.reportUrl || !results.length) return;
+
+  const unique = new Map();
+  for (const result of results) {
+    if (!result.domain) continue;
+    const key = (result.kind || '') + '|' + result.domain;
+    unique.set(key, {
+      domain: result.domain,
+      kind: result.kind || undefined,
+      status: result.status,
+      response_ms: result.response_ms == null ? undefined : result.response_ms,
+      error: result.error ? String(result.error).slice(0, 200) : undefined,
+    });
+  }
+  if (!unique.size) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    await fetch(state.reportUrl, {
+      method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
+      credentials: 'omit',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        site: state.siteKey || undefined,
+        results: [...unique.values()],
+      }),
+      keepalive: true,
+      signal: controller.signal,
+    });
+  } catch {
+    // 上报失败不影响页面展示
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function probeEndpoint(dataUrl) {
+  if (!dataUrl) return '';
+  try {
+    const url = new URL('probe', dataUrl);
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+function domainFromDataUrl(dataUrl) {
+  if (!dataUrl) return '';
+  try {
+    return (new URL(dataUrl).searchParams.get('domain') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 async function getJSON(url) {
-  const res = await fetch(url, { cache: 'no-store', headers: { accept: 'application/json' } });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.json();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: { accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ---------------- 配置加载 ---------------- */
+
+async function loadConfig() {
+  // 先读取部署目录的 config 文件，获取站点数据地址
+  const dataUrl = await resolveDataUrl();
+  state.dataUrl = dataUrl || '';
+  state.reportUrl = probeEndpoint(dataUrl);
+  state.siteKey = domainFromDataUrl(dataUrl);
+
+  if (dataUrl) {
+    try {
+      const cfg = await getJSON(dataUrl);
+      if (cfg && (cfg.groups || cfg.site)) {
+        if (cfg.site && cfg.site.key) state.siteKey = cfg.site.key;
+        return cfg;
+      }
+    } catch {
+      // 数据接口不可用时回退到内联配置
+    }
+  }
+
+  const embedded = readEmbeddedConfig();
+  if (embedded) {
+    if (embedded.site && embedded.site.key) state.siteKey = embedded.site.key;
+    return embedded;
+  }
+
+  return null;
+}
+
+async function resolveDataUrl() {
+  const explicit = (new URLSearchParams(location.search).get('domain') || '').trim();
+  const configured = await readConfigUrl();
+
+  if (configured) {
+    if (!explicit) return configured;
+    try {
+      const url = new URL(configured, location.href);
+      url.searchParams.set('domain', explicit);
+      return url.href;
+    } catch {
+      return configured;
+    }
+  }
+
+  // 兼容没有 config 文件的旧部署：使用 meta/域名推导同源接口
+  const legacyKey = legacyDomainKey();
+  if (!legacyKey || location.protocol === 'file:') return '';
+  return new URL('./site?domain=' + encodeURIComponent(legacyKey), location.href).href;
+}
+
+function legacyDomainKey() {
+  const meta = document.querySelector('meta[name="site-domain"]');
+  if (meta && meta.content.trim()) return meta.content.trim();
+
+  const host = location.hostname;
+  if (!host || host === 'localhost' || host.includes(':') || /^[\d.]+$/.test(host) || host.endsWith('.local')) {
+    return '';
+  }
+  return host;
+}
+
+async function readConfigUrl() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  const seen = new Set();
+
+  try {
+    // 相对路径优先，方便站点部署在子目录
+    for (const url of ['./config', '/config']) {
+      const resolved = new URL(url, location.href).href;
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+
+      try {
+        const res = await fetch(url, {
+          cache: 'no-store',
+          headers: { accept: 'text/plain' },
+          signal: controller.signal,
+        });
+        if (!res.ok) continue;
+        const dataUrl = parseDataUrl(await res.text());
+        if (dataUrl) return dataUrl;
+      } catch {
+        if (controller.signal.aborted) break;
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  return '';
+}
+
+function parseDataUrl(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+
+  let value = raw;
+  if (raw.startsWith('{')) {
+    try {
+      const data = JSON.parse(raw);
+      value = data.url || data.api || data.data_url || data.dataUrl || '';
+    } catch {
+      return '';
+    }
+  }
+
+  try {
+    const url = new URL(String(value).trim(), location.href);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+  } catch {
+    return '';
+  }
 }
 
 /* 静态构建会把配置内联到 <script type="application/json" id="site-config"> */
